@@ -5,6 +5,22 @@
         <description>Reprise release updates.</description>
         <language>en</language>
         <item>
+            <title>Version 1.6.82</title>
+            <sparkle:version>1.6.82</sparkle:version>
+            <sparkle:shortVersionString>1.6.82</sparkle:shortVersionString>
+            <description><![CDATA[<ul>
+<li>Keep partial live recordings and make retries safer while a broadcast is still live.</li>
+<li>Make readiness checks more accurate, time out stalled checks, and reduce repeated low-disk alerts.</li>
+<li>Update yt-dlp directly from Reprise.</li>
+<li>Clear Incoming in one action and find upcoming premieres and available replays more easily.</li>
+<li>See recording status and longer titles more clearly in compact windows.</li>
+<li>Respect the selected resolution limit when falling back to a combined stream.</li>
+</ul>]]></description>
+            <pubDate>Thu, 10 Dec 2026 20:50:15 +0000</pubDate>
+            <enclosure url="https://github.com/reelgroove-labs/reprise/releases/download/1.6.82/Reprise.zip" length="5826455" type="application/octet-stream" sparkle:edSignature="Dvoy0c1xCi8LsBCHi/RVm96vgVc4LQI+jgLAxttiAd4gaXSpOUNm+zSQRPvuQ8oq6aXJK6jooh/ooyKEqhzkDQ==" />
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+        </item>
+        <item>
             <title>Version 1.6.81</title>
             <sparkle:version>1.6.81</sparkle:version>
             <sparkle:shortVersionString>1.6.81</sparkle:shortVersionString>
