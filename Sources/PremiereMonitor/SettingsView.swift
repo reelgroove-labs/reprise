@@ -519,6 +519,19 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 4)
+
+            settingsCard(title: "Download tools", subtitle: "Keep yt-dlp up to date.") {
+                HStack(spacing: 10) {
+                    Button("Update yt-dlp") { engine.updateYtDlp() }
+                        .disabled(engine.isUpdatingYtDlp)
+                    if engine.isUpdatingYtDlp {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                if let status = engine.ytDlpUpdateStatus {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 

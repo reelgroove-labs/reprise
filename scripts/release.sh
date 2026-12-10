@@ -15,7 +15,7 @@
 # on a Keychain prompt; this script gives up after 60 s instead of hanging forever.
 #
 # Pushing and releasing go through the gh account "reprise-labs" (the active gh account on
-# this Mac has no write access to reprise-labs/reprise), without switching the active
+# this Mac has no write access to reelgroove-labs/reprise), without switching the active
 # account. Release commits are authored as reprise-labs' no-reply address, same as the
 # appcast commits before the move to the Mac mini.
 set -euo pipefail
@@ -30,7 +30,7 @@ if [ -z "$VERSION" ] || [ -z "$NOTES" ]; then
     exit 1
 fi
 
-REPO="reprise-labs/reprise"
+REPO="reelgroove-labs/reprise"
 SIGN_UPDATE="./.build/artifacts/sparkle/Sparkle/bin/sign_update"
 fail() { echo "❌ $*"; exit 1; }
 

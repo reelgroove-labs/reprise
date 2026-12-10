@@ -10,6 +10,7 @@ struct AddVideoView: View {
     /// dialog opens, so cancelling leaves it sitting in Upcoming for later, same as
     /// never having clicked Add at all.
     private let discoveredVideoId: String?
+    private let isReplay: Bool
 
     @State private var url: String
     @State private var label: String
@@ -20,6 +21,7 @@ struct AddVideoView: View {
     @State private var isLookingUp: Bool = false
     @State private var lookupMessage: String?
     @State private var lookupSucceeded: Bool = false
+    @State private var replayAvailable = false
     /// Real, per-video quality tiers from the last successful Look Up — nil until one
     /// runs, and nil again whenever it finds no format list yet (a premiere looked up
     /// before it airs). Drives the Quality picker directly when present instead of the
@@ -30,6 +32,7 @@ struct AddVideoView: View {
     init(editing video: MonitoredVideo? = nil) {
         self.editingId = video?.id
         self.discoveredVideoId = nil
+        self.isReplay = false
         _url = State(initialValue: video?.url ?? "")
         _label = State(initialValue: video?.label ?? "")
         _scheduledDate = State(initialValue: video?.scheduledDate ?? Date().addingTimeInterval(3600))
@@ -42,9 +45,10 @@ struct AddVideoView: View {
     /// fetched the same way a manual "Look Up" click would, automatically, the moment
     /// this view appears (see .task below), so the user doesn't have to click it
     /// themselves for something Reprise already had the means to fill in.
-    init(discovered: DiscoveredVideo) {
+    init(discovered: DiscoveredVideo, replay: Bool = false) {
         self.editingId = nil
         self.discoveredVideoId = discovered.videoID
+        self.isReplay = replay
         _url = State(initialValue: discovered.url)
         _label = State(initialValue: discovered.title)
         _scheduledDate = State(initialValue: discovered.scheduledDate ?? Date().addingTimeInterval(3600))
@@ -64,7 +68,7 @@ struct AddVideoView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(isEditing ? "Edit premiere" : "Add new premiere")
+            Text(isReplay ? "Download replay" : isEditing ? "Edit premiere" : "Add new premiere")
                 .font(.headline)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -74,6 +78,7 @@ struct AddVideoView: View {
                 HStack(spacing: 8) {
                     TextField("https://www.youtube.com/watch?v=...", text: $url)
                         .textFieldStyle(.roundedBorder)
+                        .disabled(isReplay)
                         .onSubmit { Task { await lookupInfo() } }
 
                     Button {
@@ -105,13 +110,15 @@ struct AddVideoView: View {
                     .textFieldStyle(.roundedBorder)
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Scheduled time")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                DatePicker("", selection: $scheduledDate)
-                    .datePickerStyle(.compact)
-                    .labelsHidden()
+            if !isReplay {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Scheduled time")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    DatePicker("", selection: $scheduledDate)
+                        .datePickerStyle(.compact)
+                        .labelsHidden()
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -166,7 +173,7 @@ struct AddVideoView: View {
                     StatusItemController.shared?.closeAddWindowAndShowMain()
                 }
                     .keyboardShortcut(.cancelAction)
-                Button(isEditing ? "Save" : "Add") {
+                Button(isReplay ? "Download replay" : isEditing ? "Save" : "Add") {
                     let succeeded: Bool
                     if let editingId {
                         succeeded = engine.updateVideo(id: editingId, url: url, label: label, scheduledDate: scheduledDate, quality: quality, downloadAltPremiumCodec: downloadAltPremiumCodec)
@@ -176,6 +183,9 @@ struct AddVideoView: View {
                     if succeeded {
                         if let discoveredVideoId {
                             engine.dismissDiscovered(byId: discoveredVideoId)
+                            if isReplay, let video = engine.videos.first(where: { $0.youtubeID == discoveredVideoId }) {
+                                engine.checkNow(video)
+                            }
                         }
                         StatusItemController.shared?.closeAddWindowAndShowMain()
                     } else {
@@ -190,7 +200,7 @@ struct AddVideoView: View {
                 // button to guard) saves whatever scheduledDate/quality were sitting
                 // there before the real values came back. Found 16-10-2026 during a
                 // review, not a real report.
-                .disabled(url.trimmingCharacters(in: .whitespaces).isEmpty || isLookingUp)
+                .disabled(url.trimmingCharacters(in: .whitespaces).isEmpty || isLookingUp || (isReplay && !replayAvailable))
             }
         }
         .padding(20)
@@ -220,6 +230,15 @@ struct AddVideoView: View {
         if let title = result.title, label.trimmingCharacters(in: .whitespaces).isEmpty {
             label = title
         }
+        if isReplay {
+            replayAvailable = result.replayAvailable
+            if let date = result.scheduledDate { scheduledDate = min(date, Date()) }
+            lookupMessage = replayAvailable ? "Replay is available."
+                : ((result.title == nil ? result.errorMessage : nil) ?? "YouTube has not made this replay available.")
+            lookupSucceeded = replayAvailable
+            return
+        }
+
         if let date = result.scheduledDate {
             scheduledDate = date
             lookupMessage = "Scheduled time filled in automatically."

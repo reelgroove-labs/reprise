@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var activityIsExpanded = false
     @State private var technicalLogIsExpanded = false
     @State private var isRefreshingIncoming = false
+    @State private var pastPremieresExpanded = false
 
     private var scheduledVideos: [MonitoredVideo] {
         engine.videos
@@ -42,6 +43,18 @@ struct ContentView: View {
         engine.videos
             .filter { $0.status == .done }
             .sorted { $0.scheduledDate > $1.scheduledDate }
+    }
+
+    private var focusedPremiere: MonitoredVideo? {
+        scheduledVideos.first { $0.status == .downloadingLive || $0.status == .downloadingVod }
+            ?? scheduledVideos.first { $0.status == .waiting && $0.scheduledDate >= Date() }
+            ?? scheduledVideos.first
+    }
+
+    private var savedRecordings: [MonitoredVideo] {
+        engine.videos.filter {
+            $0.status == .done || $0.liveFilePath != nil || $0.partialLiveFilePath != nil
+        }.sorted { $0.scheduledDate > $1.scheduledDate }
     }
 
     private var isBlockedByPermissions: Bool {
@@ -232,7 +245,7 @@ struct ContentView: View {
                         .padding(.top, 22)
                 }
 
-                if let nextVideo = scheduledVideos.first {
+                if let nextVideo = focusedPremiere {
                     Text(focusHeading(for: nextVideo.status))
                         .sectionHeading()
 
@@ -250,7 +263,7 @@ struct ContentView: View {
                         Text("Other premieres")
                             .sectionHeading()
                         VStack(spacing: 0) {
-                            ForEach(Array(scheduledVideos.dropFirst())) { video in
+                            ForEach(scheduledVideos.filter { $0.id != nextVideo.id }) { video in
                                 ScheduledVideoRow(
                                     video: video,
                                     onCheckNow: { engine.checkNow(video) },
@@ -262,11 +275,16 @@ struct ContentView: View {
                         }
                     }
                 } else {
-                    ContentUnavailableView(
-                        "No premieres scheduled",
-                        systemImage: "video.badge.plus",
-                        description: Text("Add a YouTube premiere and Reprise will take it from there.")
-                    )
+                    ContentUnavailableView {
+                        Label("No premieres scheduled", systemImage: "video.badge.plus")
+                    } actions: {
+                        Button {
+                            StatusItemController.shared?.showAddWindow()
+                        } label: {
+                            Label("Add premiere", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 80)
                 }
@@ -319,6 +337,13 @@ struct ContentView: View {
                         }
                     }
                     .disabled(isRefreshingIncoming)
+                    if !engine.discoveredVideos.isEmpty {
+                        Button {
+                            confirmClearIncoming()
+                        } label: {
+                            Label("Clear incoming", systemImage: "tray")
+                        }
+                    }
                 }
 
                 if engine.discoveredVideos.isEmpty {
@@ -353,16 +378,24 @@ struct ContentView: View {
                         .padding(.vertical, 100)
                     }
                 } else {
-                    Text("FOUND ON WATCHED CHANNELS")
-                        .sectionHeading()
-                    VStack(spacing: 0) {
-                        ForEach(engine.discoveredVideos) { discovered in
-                            DiscoveredVideoRow(
-                                video: discovered,
-                                onDismiss: { engine.dismissDiscovered(discovered) },
-                                onAdd: { StatusItemController.shared?.showAddWindow(discovered: discovered) }
-                            )
-                            Divider()
+                    TimelineView(.periodic(from: .now, by: 60)) { context in
+                        let upcoming = engine.discoveredVideos
+                            .filter { ($0.scheduledDate ?? .distantFuture) >= context.date }
+                            .sorted { ($0.scheduledDate ?? .distantFuture) < ($1.scheduledDate ?? .distantFuture) }
+                        let past = engine.discoveredVideos
+                            .filter { ($0.scheduledDate ?? .distantFuture) < context.date }
+                            .sorted { ($0.scheduledDate ?? .distantPast) > ($1.scheduledDate ?? .distantPast) }
+                        VStack(alignment: .leading, spacing: 0) {
+                            if !upcoming.isEmpty {
+                                Text("Upcoming premieres").sectionHeading()
+                                incomingRows(upcoming, replay: false)
+                            }
+                            if !past.isEmpty {
+                                DisclosureGroup("Past premieres (\(past.count))", isExpanded: $pastPremieresExpanded) {
+                                    incomingRows(past, replay: true)
+                                }
+                                .padding(.top, 22)
+                            }
                         }
                     }
                 }
@@ -373,39 +406,53 @@ struct ContentView: View {
         .navigationTitle("Reprise")
     }
 
+    private func incomingRows(_ items: [DiscoveredVideo], replay: Bool) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(items) { discovered in
+                DiscoveredVideoRow(
+                    video: discovered,
+                    isReplay: replay,
+                    onDismiss: { engine.dismissDiscovered(discovered) },
+                    onAdd: { StatusItemController.shared?.showAddWindow(discovered: discovered, replay: replay) }
+                )
+                Divider()
+            }
+        }
+    }
+
     private var recordingsContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 pageHeader(
                     title: "Recordings",
-                    subtitle: "Completed captures stay here; the files remain in your download folder."
+                    subtitle: "Live captures, partial recordings and saved replays."
                 )
 
-                if completedVideos.isEmpty {
+                if savedRecordings.isEmpty {
                     ContentUnavailableView(
-                        "No completed recordings yet",
+                        "No recordings yet",
                         systemImage: "archivebox",
-                        description: Text("Finished LIVE and VOD captures will appear here.")
+                        description: Text("Saved files appear here once they can be opened.")
                     )
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 100)
                 } else {
-                    Text("COMPLETED")
-                        .sectionHeading()
-                    VStack(spacing: 0) {
-                        ForEach(completedVideos) { video in
+                    LazyVStack(spacing: 0) {
+                        ForEach(savedRecordings) { video in
                             CompletedVideoRow(video: video) {
                                 engine.revealFile(video)
                             }
                             Divider()
                         }
                     }
-                    Button(role: .destructive) {
-                        confirmClearHistory()
-                    } label: {
-                        Label("Clear completed recordings from this list", systemImage: "trash")
+                    if !completedVideos.isEmpty {
+                        Button(role: .destructive) {
+                            confirmClearHistory()
+                        } label: {
+                            Label("Clear completed recordings from this list", systemImage: "trash")
+                        }
+                        .padding(.top, 20)
                     }
-                    .padding(.top, 20)
                 }
             }
             .padding(28)
@@ -451,8 +498,14 @@ struct ContentView: View {
                             fix.action()
                         }
                         .controlSize(.small)
+                        .disabled(key == "ytdlp-outdated" && engine.isUpdatingYtDlp)
                     }
                 }
+            }
+            if engine.permissionWarnings["ytdlp-outdated"] != nil, let status = engine.ytDlpUpdateStatus {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(14)
@@ -532,6 +585,21 @@ struct ContentView: View {
         }
     }
 
+    private func confirmClearIncoming() {
+        let ids = Set(engine.discoveredVideos.map(\.id))
+        guard !ids.isEmpty else { return }
+        let alert = NSAlert()
+        alert.messageText = "Clear Incoming?"
+        alert.informativeText = "Dismisses all \(ids.count) items currently in Incoming."
+        alert.addButton(withTitle: "Clear Incoming")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.last?.keyEquivalent = "\r"
+        alert.buttons.first?.keyEquivalent = ""
+        if alert.runModal() == .alertFirstButtonReturn {
+            engine.dismissIncoming(ids)
+        }
+    }
+
     private func confirmClearHistory() {
         let count = completedVideos.count
         guard count > 0 else { return }
@@ -569,14 +637,10 @@ private struct NextPremiereCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                StatusBadge(status: video.status)
+                StatusBadge(status: video.status, prominent: true)
                 if video.status == .waiting, video.scheduledDate > Date() {
                     Text(video.scheduledDate, style: .relative)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else if isBusy, let progress = engine.downloadProgress[video.id] {
-                    Text(progress)
-                        .font(.caption.monospacedDigit())
+                        .font(.callout.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -600,23 +664,29 @@ private struct NextPremiereCard: View {
             }
             .padding(.bottom, 12)
 
-            HStack(alignment: .top, spacing: 16) {
-                VideoThumbnail(video: video, width: 116, height: 65)
-                VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top, spacing: 14) {
+                VideoThumbnail(video: video, width: 96, height: 54)
+                VStack(alignment: .leading, spacing: 6) {
                     Text(video.label)
                         .font(.title3.weight(.semibold))
-                        .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 10) {
-                        Label(video.scheduledDate.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
-                        if let quality = video.quality, quality != .best {
-                            Text(quality.displayName)
-                        }
+                    Label(video.scheduledDate.formatted(date: .abbreviated, time: .shortened), systemImage: "calendar")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if let quality = video.quality, quality != .best {
+                        Text(quality.displayName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if isBusy, let progress = engine.downloadProgress[video.id] {
+                Label(progress, systemImage: "waveform")
+                    .font(.callout.weight(.semibold).monospacedDigit())
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
             }
 
             if video.status == .vodPending {
@@ -663,29 +733,41 @@ private struct ScheduledVideoRow: View {
         video.status == .downloadingLive || video.status == .downloadingVod
     }
 
+    private var timeLabel: some View {
+        Text(video.scheduledDate.formatted(date: .abbreviated, time: .shortened))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .top, spacing: 12) {
             VideoThumbnail(video: video, width: 52, height: 30)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text(video.label)
                     .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Text(video.scheduledDate.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(video.label)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { timeLabel; StatusBadge(status: video.status) }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) {
+                        timeLabel
+                        StatusBadge(status: video.status)
+                    }
+                }
                 if video.status == .vodPending {
                     VodWaitingDetails(video: video)
                 } else if isBusy, let progress = engine.downloadProgress[video.id] {
                     Text(progress)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.callout.monospacedDigit())
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if video.interruptedDownload != nil {
                     InterruptedDownloadDetails(video: video)
                 }
             }
-            Spacer()
-            StatusBadge(status: video.status)
+            .frame(maxWidth: .infinity, alignment: .leading)
             Menu {
                 Button("Check now", action: onCheckNow).disabled(isBusy)
                 Button("Edit premiere", action: onEdit).disabled(isBusy)
@@ -762,6 +844,21 @@ private struct CompletedVideoRow: View {
     let video: MonitoredVideo
     let onReveal: () -> Void
 
+    private var recordingFiles: [(label: String, icon: String, path: String)] {
+        let live = video.liveFilePath ?? (video.liveDone && !video.vodDone ? video.finalFilePath : nil)
+        let partial = video.partialLiveFilePath ?? (video.liveDone ? nil : live)
+        let replay = video.vodDone ? video.finalFilePath : nil
+        let entries = [
+            ("LIVE complete", "checkmark.circle", video.liveDone ? live : nil),
+            ("LIVE partial", "exclamationmark.circle", partial),
+            ("Replay saved", "play.rectangle", replay),
+        ]
+        return entries.compactMap { label, icon, path in
+            guard let path, FileManager.default.isReadableFile(atPath: path) else { return nil }
+            return (label, icon, path)
+        }
+    }
+
     private var fileSizeText: String? {
         guard let path = video.finalFilePath,
               let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int64 else {
@@ -776,9 +873,14 @@ private struct CompletedVideoRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(video.label)
                     .font(.body.weight(.medium))
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(video.label)
                 HStack(spacing: 7) {
-                    Label(video.liveDone ? "LIVE + VOD" : "VOD", systemImage: "checkmark.circle.fill")
+                    ForEach(recordingFiles, id: \.label) { file in
+                        Label(file.label, systemImage: file.icon)
+                    }
+                    if recordingFiles.isEmpty { Text("File unavailable") }
                     if let fileSizeText { Text(fileSizeText) }
                 }
                 .font(.caption)
@@ -810,8 +912,19 @@ private struct CompletedVideoRow: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button("Show in Finder", action: onReveal)
+            if !recordingFiles.isEmpty {
+                Menu("Show in Finder") {
+                    ForEach(recordingFiles, id: \.label) { file in
+                        Button(file.label) {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)])
+                        }
+                    }
+                    if recordingFiles.count > 1 {
+                        Button("All related files", action: onReveal)
+                    }
+                }
                 .controlSize(.small)
+            }
         }
         .padding(.vertical, 10)
     }
@@ -819,47 +932,64 @@ private struct CompletedVideoRow: View {
 
 private struct DiscoveredVideoRow: View {
     let video: DiscoveredVideo
+    let isReplay: Bool
     let onDismiss: () -> Void
     let onAdd: () -> Void
 
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "sparkles.tv")
-                .foregroundStyle(.secondary)
-                .frame(width: 26)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(video.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Text(video.channelName)
+    private var metadata: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let date = video.scheduledDate {
+                Label(
+                    "\(isReplay ? "Aired" : "Premieres") \(date.formatted(date: .abbreviated, time: .shortened))",
+                    systemImage: "calendar"
+                )
+                .font(.caption.weight(.medium))
+            } else {
+                Label("Premiere time unknown", systemImage: "calendar.badge.questionmark")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                HStack(spacing: 10) {
-                    if let discoveredAt = video.discoveredAt {
-                        Label(
-                            "Found \(discoveredAt.formatted(date: .abbreviated, time: .shortened))",
-                            systemImage: "clock"
-                        )
+            }
+            Text(video.channelName)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            Button("Dismiss", action: onDismiss)
+            Button(isReplay ? "Download replay" : "Add", action: onAdd)
+                .buttonStyle(.borderedProminent)
+        }
+        .controlSize(.small)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: "play.rectangle")
+                .foregroundStyle(.secondary)
+                .frame(width: 23)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(video.title)
+                    .font(.headline)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(video.title)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .bottom, spacing: 16) {
+                        metadata.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                        actions.fixedSize(horizontal: true, vertical: false)
                     }
-                    if let scheduledDate = video.scheduledDate {
-                        Label(
-                            "Premieres \(scheduledDate.formatted(date: .abbreviated, time: .shortened))",
-                            systemImage: "calendar"
-                        )
-                        .foregroundStyle(.primary)
-                    } else {
-                        Label("Premiere time not available yet", systemImage: "calendar.badge.questionmark")
+                    VStack(alignment: .leading, spacing: 8) {
+                        metadata
+                        actions.frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
             }
-            Spacer()
-            Button("Dismiss", action: onDismiss)
-                .controlSize(.small)
-            Button("Add", action: onAdd)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 12)
     }
@@ -890,20 +1020,30 @@ private struct VideoThumbnail: View {
 
 private struct StatusBadge: View {
     let status: VideoStatus
+    var prominent = false
+
+    private var label: String {
+        switch status {
+        case .downloadingLive: return "Recording LIVE"
+        case .downloadingVod: return "Downloading replay"
+        case .vodPending: return "Waiting for replay"
+        default: return status.displayName
+        }
+    }
 
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: icon(for: status))
                 .foregroundStyle(Self.color(for: status))
                 .accessibilityHidden(true)
-            Text(status.displayName)
+            Text(label)
         }
-        .font(.caption.weight(.semibold))
+        .font(prominent ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
         .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(Self.color(for: status).opacity(0.12), in: Capsule())
+        .background(Self.color(for: status).opacity(prominent ? 0.21 : 0.12), in: Capsule())
     }
 
     static func color(for status: VideoStatus) -> Color {

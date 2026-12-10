@@ -361,9 +361,9 @@ final class StatusItemController: NSObject {
     /// the discovery and lets AddVideoView fetch the scheduled time itself (see its
     /// .task), instead of committing straight to the tracked list with no chance to pick
     /// quality first.
-    func showAddWindow(discovered: DiscoveredVideo) {
-        prepareAddWindow(title: "Add new premiere")
-        addWindow?.contentView = NSHostingView(rootView: AddVideoView(discovered: discovered))
+    func showAddWindow(discovered: DiscoveredVideo, replay: Bool = false) {
+        prepareAddWindow(title: replay ? "Download replay" : "Add new premiere")
+        addWindow?.contentView = NSHostingView(rootView: AddVideoView(discovered: discovered, replay: replay))
         showAuxiliaryWindow(addWindow!)
     }
 

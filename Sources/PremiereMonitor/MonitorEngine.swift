@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import SwiftUI
 import AppKit
 import IOKit.pwr_mgt
@@ -42,12 +43,6 @@ final class MonitorEngine: ObservableObject {
     private var ytDlpPath: String {
         MonitorEngine.findExecutable("yt-dlp") ?? "/opt/homebrew/bin/yt-dlp"
     }
-    /// Which command updates this particular yt-dlp: a Homebrew install (its symlink
-    /// resolves into a Cellar) is updated with brew, a standalone binary updates itself.
-    private var ytDlpUpdateCommand: String {
-        let resolved = URL(fileURLWithPath: ytDlpPath).resolvingSymlinksInPath().path
-        return resolved.contains("/Cellar/") ? "brew upgrade yt-dlp" : "yt-dlp -U"
-    }
     private var ffmpegPath: String? { MonitorEngine.findExecutable("ffmpeg") }
     private var ffprobePath: String? { MonitorEngine.findExecutable("ffprobe") }
     private var brewPath: String? { MonitorEngine.findExecutable("brew") }
@@ -78,8 +73,10 @@ final class MonitorEngine: ObservableObject {
     init() {
         self.settings = Store.loadSettings()
         self.videos = Store.load()
-        self.channels = Store.loadChannels()
-        self.discoveredVideos = Store.loadDiscovered()
+        let savedChannels = Store.loadChannels()
+        self.channels = savedChannels
+        let dismissedIDs = Set(savedChannels.flatMap { $0.dismissedIncomingIDs ?? [] })
+        self.discoveredVideos = Store.loadDiscovered().filter { !dismissedIDs.contains($0.id) }
         log("Reprise started. Download folder: \(downloadRoot.path)")
         trashOldAppBackups()
         checkDownloadFolderWritable()
@@ -125,7 +122,7 @@ final class MonitorEngine: ObservableObject {
     /// 19-09-2026 al een hele avond (de Homebrew-verhuizing en de node-
     /// symlink). Bijwerken blijft dus een bewuste actie van de gebruiker:
     /// `brew upgrade yt-dlp` bij een Homebrew-installatie, `yt-dlp -U` bij een
-    /// losse binary van GitHub (zie `ytDlpUpdateCommand`). Homebrew loopt soms
+    /// losse binary van GitHub. Homebrew loopt soms
     /// weken achter op GitHub (22-10-2026: 2026.8.19 vs 2026.10.21), dus een
     /// losse binary die zichzelf bijwerkt is dan de praktische keuze.
     ///
@@ -213,10 +210,10 @@ final class MonitorEngine: ObservableObject {
         permissionWarnings["ytdlp-outdated"] = "yt-dlp is outdated (\(huidig) → \(nieuwste)) — YouTube changes "
             + "often break older versions silently."
         log("⚠️ yt-dlp is outdated: \(huidig), latest is \(nieuwste). "
-           + "YouTube changes often break older versions silently. Run: \(ytDlpUpdateCommand)")
+           + "Choose Update yt-dlp in Reprise.")
         if !silent {
             notify(title: "Reprise — yt-dlp is outdated",
-                  message: "\(huidig) → \(nieuwste) available. Use Update in Reprise, or run in Terminal: \(ytDlpUpdateCommand)")
+                  message: "\(huidig) → \(nieuwste) available. Choose Update yt-dlp in Reprise.")
         }
     }
 
@@ -235,18 +232,61 @@ final class MonitorEngine: ObservableObject {
         return versions["stable"] as? String
     }
 
-    /// The Update button on the "yt-dlp is outdated" warning. Targets the exact binary
-    /// Reprise runs (absolute paths) — on 28-10-2026 a plain `yt-dlp -U` typed in
-    /// Terminal on the MacBook Pro updated a *different* yt-dlp than the Homebrew one
-    /// Reprise actually uses. Visible in Terminal, same reasoning as installMissingTools().
+    @Published private(set) var isUpdatingYtDlp = false
+    @Published private(set) var ytDlpUpdateStatus: String?
+
     func updateYtDlp() {
-        let command: String
-        if isHomebrewYtDlp, let brew = brewPath {
-            command = "\(brew) upgrade yt-dlp"
-        } else {
-            command = "'\(ytDlpPath)' -U"
+        guard !isUpdatingYtDlp else { return }
+        guard activeDownloadCount == 0, checkingNow.isEmpty else {
+            ytDlpUpdateStatus = "Wait for the current video check or download to finish, then try again."
+            return
         }
-        runInTerminal(command)
+
+        let executable: String
+        let arguments: [String]
+        if isHomebrewYtDlp {
+            guard let brewPath else {
+                ytDlpUpdateStatus = "Homebrew could not be found."
+                return
+            }
+            executable = brewPath
+            arguments = ["upgrade", "yt-dlp"]
+        } else {
+            executable = ytDlpPath
+            arguments = ["--ignore-config", "-U"]
+        }
+
+        isUpdatingYtDlp = true
+        ytDlpUpdateStatus = "Updating yt-dlp…"
+        Task {
+            defer { isUpdatingYtDlp = false }
+            var environment = ProcessInfo.processInfo.environment
+            environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:"
+                + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
+            environment["NONINTERACTIVE"] = "1"
+            let (code, output, error) = await runProcess(
+                executable, arguments, timeout: 600, environment: environment
+            )
+            guard code == 0 else {
+                let detail = tail(error.isEmpty ? output : error, lines: 3)
+                let message = "Could not update yt-dlp. \(detail)"
+                ytDlpUpdateStatus = message
+                log(message)
+                return
+            }
+            let (status, versionOutput, _) = await runProcess(ytDlpPath, ["--version"])
+            let version = versionOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard status == 0, !version.isEmpty else {
+                let message = "The update finished, but Reprise could not verify yt-dlp."
+                ytDlpUpdateStatus = message
+                log(message)
+                return
+            }
+            await checkYtDlpVersion(force: true, silent: true)
+            let message = "yt-dlp \(version) is ready."
+            ytDlpUpdateStatus = message
+            log(message)
+        }
     }
 
     /// Opens Terminal and runs `command` there, visibly.
@@ -419,16 +459,15 @@ final class MonitorEngine: ObservableObject {
             + "need several GB. Free up space before the next premiere."
         permissionWarnings["disk-space"] = low ? msg : nil
 
-        guard low else {
+        // Wait for a meaningful recovery before sending another low-space alert.
+        let recoveryMargin = max(1_000_000_000, lowDiskThresholdBytes / 10)
+        if free >= lowDiskThresholdBytes + recoveryMargin {
             diskSpaceWarned = false
-            return
         }
-        guard !diskSpaceWarned else { return }
+        guard low, !silent, !diskSpaceWarned else { return }
         diskSpaceWarned = true
         log("❌ LOW DISK SPACE: \(formattedBytes(free)) free at \(downloadRoot.path).")
-        if !silent {
-            notify(title: "Reprise: low disk space", message: msg)
-        }
+        notify(title: "Reprise: low disk space", message: msg)
     }
 
     /// Without yt-dlp or ffmpeg, Reprise can't download anything at all — more fundamental
@@ -788,15 +827,22 @@ final class MonitorEngine: ObservableObject {
     }
 
     func dismissDiscovered(_ discovered: DiscoveredVideo) {
-        discoveredVideos.removeAll { $0.id == discovered.id }
-        Store.saveDiscovered(discoveredVideos)
+        dismissIncoming([discovered.id])
     }
 
-    /// Same as above, by id — used once AddVideoView's own Add button (opened from a
-    /// Discovered row) actually succeeds, since by then the view only has the id, not
-    /// the DiscoveredVideo struct itself.
     func dismissDiscovered(byId videoID: String) {
-        discoveredVideos.removeAll { $0.videoID == videoID }
+        dismissIncoming([videoID])
+    }
+
+    func dismissIncoming(_ ids: Set<String>) {
+        let dismissed = Dictionary(grouping: discoveredVideos.filter { ids.contains($0.id) }, by: \.channelId)
+        for index in channels.indices {
+            guard let entries = dismissed[channels[index].id] else { continue }
+            let previous = channels[index].dismissedIncomingIDs ?? []
+            channels[index].dismissedIncomingIDs = Set(previous).union(entries.map(\.id)).sorted()
+        }
+        Store.saveChannels(channels)
+        discoveredVideos.removeAll { ids.contains($0.id) }
         Store.saveDiscovered(discoveredVideos)
     }
 
@@ -894,7 +940,8 @@ final class MonitorEngine: ObservableObject {
             }
         }
         guard let currentIndex = channels.firstIndex(where: { $0.id == id }) else { return }
-        for discovery in discoveries {
+        let dismissedIDs = Set(channels.flatMap { $0.dismissedIncomingIDs ?? [] })
+        for discovery in discoveries where !dismissedIDs.contains(discovery.id) {
             if channels[currentIndex].automaticallySchedules == true,
                let date = discovery.scheduledDate, !Store.loadFailed {
                 addVideo(url: discovery.url, label: discovery.title, scheduledDate: date,
@@ -995,6 +1042,7 @@ final class MonitorEngine: ObservableObject {
             // skipping the wait it should actually be doing for the new one.
             v.liveFinishedAt = nil
             v.liveFilePath = nil
+            v.partialLiveFilePath = nil
             v.vodWaitingSince = nil
             v.vodWaitReason = nil
             v.activeDownloadFolder = nil
@@ -1048,10 +1096,19 @@ final class MonitorEngine: ObservableObject {
     }
 
     private func downloadFolder(for video: MonitoredVideo, kind: InterruptedDownload.Kind) -> URL {
+        let folder: URL
         if let interruption = video.interruptedDownload, interruption.kind == kind {
-            return recoveryFolder(for: interruption)
+            folder = recoveryFolder(for: interruption)
+        } else {
+            folder = downloadRoot
         }
-        return downloadRoot
+        if kind == .live, let partialPath = video.liveFilePath,
+           URL(fileURLWithPath: partialPath).deletingLastPathComponent().standardizedFileURL.path
+            == folder.standardizedFileURL.path {
+            // A playable fragment can share the next download's filename.
+            return downloadRoot.appendingPathComponent("LIVE retry \(UUID().uuidString)", isDirectory: true)
+        }
+        return folder
     }
 
     func revealLiveRecording(_ video: MonitoredVideo) {
@@ -1121,56 +1178,53 @@ final class MonitorEngine: ObservableObject {
 
     // MARK: - Process helpers
 
-    private func runProcess(_ path: String, _ args: [String]) async -> (Int32, String, String) {
-        // The whole body runs on a background queue: withCheckedContinuation executes its
-        // closure synchronously on the caller's actor — the main actor here — so the
-        // waitUntilExit() below used to freeze the UI for as long as yt-dlp ran. At
-        // launch (yt-dlp version + cookie check) that meant the menu bar icon wouldn't
-        // open for a long while, or ~6 minutes on a bad network (28-10-2026).
+    private func runProcess(
+        _ path: String, _ args: [String], timeout: TimeInterval = 90,
+        environment: [String: String]? = nil
+    ) async -> (Int32, String, String) {
         await withCheckedContinuation { continuation in
-          DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: path)
-            process.arguments = args
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(returning: (-1, "", "\(error)"))
-                return
+            DispatchQueue.global(qos: .userInitiated).async {
+                let directory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("Reprise-process-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: directory) }
+                do {
+                    try FileManager.default.createDirectory(
+                        at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                    )
+                    let stdout = directory.appendingPathComponent("stdout")
+                    let stderr = directory.appendingPathComponent("stderr")
+                    try Data().write(to: stdout)
+                    try Data().write(to: stderr)
+                    let outHandle = try FileHandle(forWritingTo: stdout)
+                    defer { try? outHandle.close() }
+                    let errHandle = try FileHandle(forWritingTo: stderr)
+                    defer { try? errHandle.close() }
+                    let exited = DispatchSemaphore(value: 0)
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: path)
+                    process.arguments = args
+                    process.environment = environment
+                    // Files avoid blocked pipes, even if a child inherits the output.
+                    process.standardOutput = outHandle
+                    process.standardError = errHandle
+                    process.terminationHandler = { _ in exited.signal() }
+                    try process.run()
+                    if exited.wait(timeout: .now() + timeout) == .timedOut {
+                        if process.isRunning { process.terminate() }
+                        if exited.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
+                            _ = kill(process.processIdentifier, SIGKILL)
+                        }
+                        let executable = process.executableURL?.lastPathComponent ?? path
+                        continuation.resume(returning: (124, "", "\(executable) timed out after \(Int(timeout)) seconds."))
+                        return
+                    }
+                    let out = (try? String(contentsOf: stdout, encoding: .utf8)) ?? ""
+                    let err = (try? String(contentsOf: stderr, encoding: .utf8)) ?? ""
+                    continuation.resume(returning: (process.terminationStatus, out, err))
+                } catch {
+                    continuation.resume(returning: (-1, "", String(describing: error)))
+                }
             }
-            // Eerst leegdrinken, dán pas wachten. Andersom loopt het vast: een
-            // pijp houdt ongeveer 64 kB vast, en zolang niemand leest blijft
-            // yt-dlp hangen op schrijven — terwijl waitUntilExit() wacht tot
-            // yt-dlp stopt. Beide wachten dan op elkaar.
-            //
-            // Dat gebeurde op 19-09-2026 en het verklaart waarom het jarenlang
-            // leek te werken: bij een lopende uitzending is de metadata klein
-            // genoeg, maar zodra dezelfde video een VOD wordt staat de hele
-            // formatlijst erin — 636 kB, dus ruim tien keer de buffer. Elke
-            // VOD-controle liep daarop vast, zonder foutmelding.
-            var outData = Data()
-            var errData = Data()
-            let leesGroep = DispatchGroup()
-            leesGroep.enter()
-            DispatchQueue.global().async {
-                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                leesGroep.leave()
-            }
-            leesGroep.enter()
-            DispatchQueue.global().async {
-                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                leesGroep.leave()
-            }
-            process.waitUntilExit()
-            leesGroep.wait()
-            let out = String(data: outData, encoding: .utf8) ?? ""
-            let err = String(data: errData, encoding: .utf8) ?? ""
-            continuation.resume(returning: (process.terminationStatus, out, err))
-          }
         }
     }
 
@@ -1405,7 +1459,7 @@ final class MonitorEngine: ObservableObject {
         let (status, _, error) = await runProcess(ffmpegPath, [
             "-v", "error", "-n", "-i", video.path, "-i", audio.path,
             "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", temporary.path
-        ])
+        ], timeout: 600)
         guard status == 0, await validRecording(at: temporary.path) else {
             log("[\(label)] Recovery merge failed: \(tail(error))")
             return nil
@@ -1503,6 +1557,7 @@ final class MonitorEngine: ObservableObject {
         /// options for *this* video, read straight off its real format list, the
         /// same way YouTube's own quality menu only shows tiers that actually exist.
         var availableQualities: [VideoQuality]?
+        var replayAvailable = false
     }
 
     func lookupVideoInfo(url: String) async -> VideoLookupResult {
@@ -1541,8 +1596,11 @@ final class MonitorEngine: ObservableObject {
         // a premiere to actually finish downloading before Premium* shows up.
         if hasPremiumFormat(meta: meta) { settings.youtubePremiumConfirmed = true }
 
+        let hasFormats = !((meta["formats"] as? [Any])?.isEmpty ?? true)
+        let replayAvailable = hasFormats && desiredPhase(meta: meta, scheduled: scheduledDate ?? Date()) == "vod"
         return VideoLookupResult(title: title, scheduledDate: scheduledDate, isLiveNow: isLive,
-                                  errorMessage: errorMessage, availableQualities: availableQualities(meta: meta))
+                                 errorMessage: errorMessage, availableQualities: availableQualities(meta: meta),
+                                 replayAvailable: replayAvailable)
     }
 
     /// Looks for YouTube Premium's enhanced-bitrate track in an already-fetched format
@@ -2046,7 +2104,8 @@ final class MonitorEngine: ObservableObject {
         // Foutcode is hier geen eindoordeel: zie reddenNaFout. Eerst kijken wat
         // er op schijf staat, dan pas iemand wakker maken.
         if let gered = await reddenNaFout(root: root, url: url, tag: tag, label: label) {
-            log("[\(label)] Done despite the error code (\(tag)) → \(gered)")
+            let recoveryStatus = isLive ? "Partial live recording saved" : "Recording recovered"
+            log("[\(label)] \(recoveryStatus) (\(tag)) → \(gered)")
             // Geen format_id beschikbaar hier — de --print after_move-regel vuurt
             // alleen bij een schone afsluiting, en dit pad is juist voor een
             // vuile. reddenNaFout() wordt alleen gebruikt als de losse sporen al
@@ -2082,7 +2141,7 @@ final class MonitorEngine: ObservableObject {
             try? (geredHeader + geredFormatsSection + transcript).write(
                 to: geredDir.appendingPathComponent(geredBase + ".ytdlp.log"),
                 atomically: true, encoding: .utf8)
-            return (true, gered, nil, nil, nil)
+            return (!isLive, gered, nil, nil, nil)
         }
 
         let failure = rc == 0 ? "yt-dlp exited successfully, but no playable recording was verified." : tail(err, lines: 12)
@@ -2770,7 +2829,7 @@ final class MonitorEngine: ObservableObject {
     }
 
     private func checkOneVideo(index: Int, forceCheck: Bool = false, acceptAvailableVod: Bool = false) async {
-        guard videos.indices.contains(index) else { return }
+        guard !isUpdatingYtDlp, videos.indices.contains(index) else { return }
         let videoId = videos[index].id
         guard !checkingNow.contains(videoId) else {
             log("[\(videos[index].label)] Already checking this one — skipped a second, overlapping check.")
@@ -2953,9 +3012,20 @@ final class MonitorEngine: ObservableObject {
                 v.vodWaitReason = "Waiting for YouTube to publish the VOD."
                 notify(title: "Live download complete", message: "\(v.label) — now waiting for the VOD version.")
             } else {
-                v.retryNotBefore = Date().addingTimeInterval(5 * 60)
-                log("[\(v.label)] Failed — next attempt not before 5 minutes from now.")
-                notifyFailureThrottled(videoId: v.id, title: "Live download failed", message: "\(v.label) — check the log on the Mac Mini.")
+                if let path {
+                    v.liveFilePath = path
+                    v.partialLiveFilePath = path
+                }
+                v.interruptedDownload = InterruptedDownload(kind: .live, folder: folder.path)
+                let retryDelay: TimeInterval = path == nil ? 5 * 60 : 30
+                v.retryNotBefore = Date().addingTimeInterval(retryDelay)
+                if path != nil {
+                    notifyFailureThrottled(videoId: v.id, title: "Live recording interrupted",
+                                           message: "\(v.label) — a partial recording was saved. Reprise will check whether the broadcast is still live.")
+                } else {
+                    log("[\(v.label)] Failed — next attempt not before 5 minutes from now.")
+                    notifyFailureThrottled(videoId: v.id, title: "Live download failed", message: "\(v.label) — check the log on the Mac Mini.")
+                }
             }
         } else if phase == "vod", !v.vodDone {
             // YouTube doesn't expose the proper adaptive-quality VOD formats the
@@ -3062,6 +3132,8 @@ final class MonitorEngine: ObservableObject {
                 }
                 if v.liveDone {
                     notify(title: "Premiere captured!", message: "\(v.label) — both LIVE and VOD have been downloaded\(kwaliteit)\(bevestiging).")
+                } else if v.liveFilePath != nil {
+                    notify(title: "VOD downloaded", message: "\(v.label) — VOD saved\(kwaliteit)\(bevestiging). A partial LIVE recording was also retained.")
                 } else {
                     notify(title: "VOD downloaded", message: "\(v.label) — VOD saved\(kwaliteit)\(bevestiging). The live broadcast wasn't "
                         + "captured separately (the live window was likely missed).")
@@ -3101,7 +3173,7 @@ final class MonitorEngine: ObservableObject {
         var problems: [String] = []
 
         if let outdated = ytDlpOutdatedVersions {
-            problems.append("yt-dlp is outdated (\(outdated.current) → \(outdated.latest)) — run: \(ytDlpUpdateCommand)")
+            problems.append("yt-dlp is outdated (\(outdated.current) → \(outdated.latest)). Choose Update yt-dlp in Reprise.")
         }
         if permissionWarnings["download-folder"] != nil {
             problems.append("Can't write to the download folder — check Full Disk Access.")
@@ -3110,6 +3182,12 @@ final class MonitorEngine: ObservableObject {
             problems.append("Can't read \(browser.displayName)'s cookies — login-gated premieres will fail.")
         } else if cookieBrowser == nil {
             problems.append("No supported browser (Chrome or Safari) found — login-gated premieres will fail.")
+        }
+        if let loginWarning = permissionWarnings["cookie-login"] {
+            problems.append(loginWarning)
+        }
+        if let toolsWarning = permissionWarnings["external-tools"] {
+            problems.append(toolsWarning)
         }
         if let diskWarning = permissionWarnings["disk-space"] {
             problems.append(diskWarning)
@@ -3175,6 +3253,7 @@ final class MonitorEngine: ObservableObject {
     private var scheduledVideoChecks: Set<UUID> = []
 
     private func tick() {
+        guard !isUpdatingYtDlp else { return }
         if maintenanceTask == nil {
             maintenanceTask = Task { [weak self] in
                 guard let self else { return }

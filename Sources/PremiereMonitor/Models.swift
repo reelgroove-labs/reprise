@@ -80,7 +80,7 @@ enum VideoQuality: String, Codable, CaseIterable, Identifiable {
     /// streaming experiment" warning seen in passing during the same
     /// investigation — that warning was real but unrelated to this.
     var formatFilter: String {
-        let avc1Best = heightCap.map { "bv[vcodec^=avc1][height<=\($0)]+ba/b" } ?? "bv[vcodec^=avc1]+ba/b"
+        let avc1Best = heightCap.map { "bv[vcodec^=avc1][height<=\($0)]+ba/b[height<=\($0)]" } ?? "bv[vcodec^=avc1]+ba/b"
         guard self == .premium else { return avc1Best }
         return "bv[format_note*=Premium]+ba/" + avc1Best
     }
@@ -142,6 +142,7 @@ struct MonitoredVideo: Identifiable, Codable, Equatable {
     var lastChecked: Date? = nil
     var finalFilePath: String? = nil
     var liveFilePath: String? = nil
+    var partialLiveFilePath: String? = nil
     var vodWaitingSince: Date? = nil
     var vodWaitReason: String? = nil
     var activeDownloadFolder: String? = nil
@@ -265,6 +266,7 @@ struct TrackedChannel: Identifiable, Codable, Equatable {
     /// surfaces genuinely new ones instead of re-reporting the same premiere
     /// every day until it airs.
     var knownUpcomingIDs: [String] = []
+    var dismissedIncomingIDs: [String]? = nil
     var automaticallySchedules: Bool? = nil
     var lastChecked: Date? = nil
 }

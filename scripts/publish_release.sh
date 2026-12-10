@@ -38,7 +38,7 @@ NEW_ITEM="        <item>
             <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
             <description><![CDATA[$NOTES]]></description>
             <pubDate>$PUB_DATE</pubDate>
-            <enclosure url=\"https://github.com/reprise-labs/reprise/releases/download/$VERSION/Reprise.zip\" length=\"$LENGTH\" type=\"application/octet-stream\" sparkle:edSignature=\"$ED_SIGNATURE\" />
+            <enclosure url=\"https://github.com/reelgroove-labs/reprise/releases/download/$VERSION/Reprise.zip\" length=\"$LENGTH\" type=\"application/octet-stream\" sparkle:edSignature=\"$ED_SIGNATURE\" />
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
         </item>"
 
