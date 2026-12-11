@@ -10,7 +10,7 @@ when YouTube makes it available.
 
 Apple Silicon · macOS 14 or later · Requires yt-dlp and ffmpeg
 
-![Reprise Scheduled view showing a live recording and two upcoming premieres with example data](Artwork/Scheduled.png)
+![Reprise Scheduled view in light mode with an example live recording and upcoming premiere](Artwork/Scheduled.png)
 
 ## Install
 
